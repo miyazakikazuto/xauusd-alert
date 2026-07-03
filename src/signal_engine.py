@@ -478,9 +478,14 @@ def _build_history_update(cfg: dict, sig: dict, alerted: bool) -> dict | None:
         "alerted": alerted,
     })
 
-    # Newest-first: entry terbaru selalu di index 0. Ambil 50 TERBARU
-    # (bukan 50 terakhir dari urutan lama) → slice dari depan.
-    history[today] = history[today][:50]
+    # Newest-first: entry terbaru selalu di index 0. Ambil N TERBARU
+    # (bukan N terakhir dari urutan lama) → slice dari depan.
+    # Trading day sekarang 24 jam penuh (04:00 WIB -> 04:00 WIB besok).
+    # Non-alert history di-throttle ~tiap 10 menit -> ±144 entri/hari maksimal.
+    # Cap dinaikkan ke 200 supaya seluruh entri 1 trading day tertampung
+    # (dulu cap 50 cukup karena window lama cuma 4 jam/hari).
+    MAX_HISTORY_PER_DAY = 200
+    history[today] = history[today][:MAX_HISTORY_PER_DAY]
     cutoff = (wib_now - timedelta(days=7)).strftime("%Y-%m-%d")
     history = {k: v for k, v in history.items() if k >= cutoff}
 
