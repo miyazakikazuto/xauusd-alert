@@ -37,6 +37,33 @@ def to_wib_str(dt_utc: datetime, fmt: str = "%H:%M") -> str:
     return dt_utc.astimezone(WIB).strftime(fmt)
 
 
+# ─── TRADING DAY (cutoff 04:00 WIB, mengikuti London Close) ───────────────────
+DAILY_CUTOFF_HOUR = 4  # 04:00 WIB
+
+def trading_day_key(dt_wib: datetime) -> str:
+    """
+    Key 'hari trading': dimulai jam 04:00 WIB, berakhir 03:59 WIB besok.
+    Contoh: entry jam 00:01-03:59 WIB masuk ke trading day KEMARIN
+    (karena trading day kemarin belum ditutup, masih berjalan sampai jam 04:00).
+    Entry jam 04:00 WIB ke atas masuk ke trading day HARI INI (baru mulai).
+    """
+    cutoff_today = dt_wib.replace(hour=DAILY_CUTOFF_HOUR, minute=0, second=0, microsecond=0)
+    if dt_wib < cutoff_today:
+        trading_date = dt_wib.date() - timedelta(days=1)
+    else:
+        trading_date = dt_wib.date()
+    return trading_date.strftime("%Y-%m-%d")
+
+
+def just_closed_trading_day(dt_wib: datetime) -> str:
+    """
+    Dipakai khusus saat run_daily_summary (dijadwalkan ~04:00 WIB / 21:00 UTC).
+    Return key trading day yang BARU SAJA DITUTUP (mulai kemarin jam 04:00,
+    berakhir hari ini jam 04:00) — bukan trading day yang baru saja dimulai.
+    """
+    return (dt_wib.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+
+
 # ─── CONFIG (SECRETS) ──────────────────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID   = os.environ["TELEGRAM_CHAT_ID"]
@@ -431,8 +458,8 @@ def _build_history_update(cfg: dict, sig: dict, alerted: bool) -> dict | None:
             return None
 
     wib_now    = now_utc.astimezone(WIB)
-    today      = wib_now.strftime("%Y-%m-%d")   # tanggal WIB
-    time_str   = wib_now.strftime("%H:%M")       # jam WIB
+    today      = trading_day_key(wib_now)         # key trading day (cutoff 04:00 WIB)
+    time_str   = wib_now.strftime("%H:%M")         # jam WIB
 
     history = gist_read(cfg["gist_history"])
 
@@ -467,7 +494,7 @@ def run_daily_summary(cfg: dict):
     kirim rekap ke Telegram. Dipanggil jam 21:00 UTC (= 04:00 WIB besok).
     History key sudah dalam WIB, jadi pakai today WIB.
     """
-    today = now_wib().strftime("%Y-%m-%d")   # ← WIB date
+    today = just_closed_trading_day(now_wib())   # ← trading day yg baru ditutup (04:00 WIB)
     history = gist_read(cfg["gist_history"])
     entries = history.get(today, [])
 
@@ -481,7 +508,7 @@ def run_daily_summary(cfg: dict):
     if not entries:
         msg = (
             f"📋 {cfg['asset_emoji']} <b>{cfg['display']} Daily Summary</b>\n"
-            f"📅 {today} | Close London Session\n"
+            f"📅 {today} 04:00 WIB → besok 04:00 WIB\n"
             f"━━━━━━━━━━━━━━\n"
             f"Tidak ada sinyal aktif hari ini.\n"
         )
@@ -540,7 +567,7 @@ def run_daily_summary(cfg: dict):
 
     msg = (
         f"📊 {cfg['asset_emoji']} <b>{cfg['display']} Daily Summary</b>\n"
-        f"📅 {today} | London Close 04:00 WIB\n"
+        f"📅 {today} 04:00 WIB → besok 04:00 WIB (London Close)\n"
         f"━━━━━━━━━━━━━━\n"
         f"{bias_emoji} <b>Bias Hari Ini: {dominant}</b> ({dominant_pct}%)\n"
         f"\n"
