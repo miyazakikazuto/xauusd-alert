@@ -17,6 +17,7 @@ Multi-Asset Signal Engine v3.2
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -65,11 +66,45 @@ def just_closed_trading_day(dt_wib: datetime) -> str:
 
 
 # ─── CONFIG (SECRETS) ──────────────────────────────────────────────────────────
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-TELEGRAM_CHAT_ID   = os.environ["TELEGRAM_CHAT_ID"]
-TWELVEDATA_API_KEY = os.environ["TWELVEDATA_API_KEY"]
-STATE_GIST_ID      = os.environ["STATE_GIST_ID"]
-GH_PAT_GIST        = os.environ["GH_PAT_GIST"]
+# Dibaca dengan .get() supaya secret yang hilang dilaporkan jelas oleh
+# _require_secrets() di main() (bukan crash KeyError saat import).
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
+TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID")
+TWELVEDATA_API_KEY = os.environ.get("TWELVEDATA_API_KEY")
+STATE_GIST_ID      = os.environ.get("STATE_GIST_ID")
+GH_PAT_GIST        = os.environ.get("GH_PAT_GIST")
+
+
+def _scrub_secrets(text: str) -> str:
+    """Hapus nilai secret yang mungkin nyangkut di pesan error.
+
+    Pesan exception dari `requests` bisa berisi URL lengkap — termasuk
+    `apikey=` TwelveData dan token bot di URL Telegram. Bersihkan dulu
+    sebelum teks itu masuk log atau pesan Telegram.
+    """
+    text = re.sub(r"apikey=[^&\s\"']+", "apikey=<hidden>", text)
+    text = re.sub(r"(api\.telegram\.org/bot)[^/\s\"']+", r"\1<hidden>", text)
+    text = re.sub(r"(Bearer\s+)\S+", r"\1<hidden>", text)
+    return text
+
+
+def _require_secrets():
+    """Pastikan semua secret ter-set. Raise dengan NAMA secret yang hilang
+    (bukan nilainya) supaya penyebabnya langsung ketahuan di log/alert."""
+    missing = [
+        name for name, val in (
+            ("TELEGRAM_BOT_TOKEN", TELEGRAM_BOT_TOKEN),
+            ("TELEGRAM_CHAT_ID", TELEGRAM_CHAT_ID),
+            ("TWELVEDATA_API_KEY", TWELVEDATA_API_KEY),
+            ("STATE_GIST_ID", STATE_GIST_ID),
+            ("GH_PAT_GIST", GH_PAT_GIST),
+        )
+        if not val
+    ]
+    if missing:
+        raise RuntimeError(
+            "Secret GitHub Actions belum di-set: " + ", ".join(missing)
+        )
 
 INTERVAL   = "15min"
 EMA_FAST   = 9
@@ -126,11 +161,27 @@ def _gist_headers():
     }
 
 
+def _gist_raise_for_status(r, action: str):
+    """raise_for_status dengan pesan jelas saat token Gist bermasalah.
+    401 hampir pasti berarti GH_PAT_GIST expired / tidak punya akses —
+    sebut itu secara eksplisit, tanpa pernah mencetak tokennya."""
+    try:
+        r.raise_for_status()
+    except requests.exceptions.HTTPError as e:
+        if r.status_code == 401:
+            raise RuntimeError(
+                f"Gist API 401 Unauthorized saat {action} — secret GH_PAT_GIST "
+                "kemungkinan expired atau tidak punya akses ke gist ini. "
+                "Buat PAT baru (scope gist) dan update secret GH_PAT_GIST."
+            ) from e
+        raise
+
+
 def gist_read(filename: str) -> dict:
     """Baca satu file dari Gist, return {} jika tidak ada atau parse error."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
     r = requests.get(url, headers=_gist_headers(), timeout=10)
-    r.raise_for_status()
+    _gist_raise_for_status(r, "baca gist")
     files = r.json().get("files", {})
     if filename not in files:
         return {}
@@ -152,7 +203,7 @@ def gist_write(filename: str, data: dict):
             print(f"Gist 409 conflict — retry setelah 2 detik...")
             time.sleep(2)
             continue
-        r.raise_for_status()
+        _gist_raise_for_status(r, "tulis gist")
         break
 
 
@@ -173,7 +224,7 @@ def gist_write_multi(files: dict):
             print(f"Gist 409 conflict — retry setelah 2 detik...")
             time.sleep(2)
             continue
-        r.raise_for_status()
+        _gist_raise_for_status(r, "tulis gist")
         break
 
 
@@ -190,8 +241,36 @@ def send_telegram(text: str):
     return r.json()
 
 
+# ─── ERROR ALERT ──────────────────────────────────────────────────────────────
+def _send_error_alert(mode: str, symbol_key: str, exc: BaseException):
+    """Kirim alert error singkat ke Telegram saat engine gagal.
+
+    Isi: mode, symbol, tipe + pesan exception (sudah di-scrub dari secret).
+    Kalau pengiriman alert-nya sendiri gagal, jangan lempar exception baru —
+    cukup tulis ke log supaya exit code asli tetap 1.
+    """
+    try:
+        text = (
+            f"🚨 <b>XAU Alert — Error</b>\n"
+            f"Mode: {mode} | Symbol: {symbol_key}\n"
+            f"Error: {type(exc).__name__}: {_scrub_secrets(str(exc))}"
+        )
+        send_telegram(text)
+        print("[error-alert] Alert error terkirim ke Telegram")
+    except Exception as e:
+        print(f"[error-alert] Gagal kirim alert error: "
+              f"{type(e).__name__}: {_scrub_secrets(str(e))}")
+
+
 # ─── MARKET DATA ──────────────────────────────────────────────────────────────
 def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
+    """Ambil candle dari TwelveData dengan retry untuk error transient.
+
+    Retry 3x (backoff 2 detik, 4 detik) untuk: HTTP 429, HTTP 5xx,
+    timeout, koneksi putus, dan respons bukan JSON. Error 4xx lain dan
+    respons error TwelveData yang bukan rate-limit langsung gagal —
+    retry tidak akan membantu.
+    """
     url = "https://api.twelvedata.com/time_series"
     params = {
         "symbol": cfg["td_symbol"],
@@ -201,13 +280,50 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
     }
     if cfg.get("td_exchange"):
         params["exchange"] = cfg["td_exchange"]
-    r = requests.get(url, params=params, timeout=15)
-    r.raise_for_status()
-    data = r.json()
-    if "values" not in data:
-        raise ValueError(f"TwelveData error [{cfg['display']}]: {data}")
-    # Diurutkan dari terlama ke terbaru
-    return list(reversed(data["values"]))
+
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            r = requests.get(url, params=params, timeout=15)
+            if r.status_code == 429 or r.status_code >= 500:
+                last_error = RuntimeError(
+                    f"TwelveData HTTP {r.status_code} [{cfg['display']}]"
+                )
+            else:
+                r.raise_for_status()
+                try:
+                    data = r.json()
+                except ValueError as e:
+                    last_error = RuntimeError(
+                        f"TwelveData respons bukan JSON [{cfg['display']}]: {e}"
+                    )
+                    data = None
+                if data is not None:
+                    if "values" in data:
+                        # Diurutkan dari terlama ke terbaru
+                        return list(reversed(data["values"]))
+                    code = data.get("code", "?")
+                    message = data.get("message", data)
+                    if str(code) == "429":
+                        last_error = RuntimeError(
+                            f"TwelveData rate limit [{cfg['display']}]: {message}"
+                        )
+                    else:
+                        raise ValueError(
+                            f"TwelveData error [{cfg['display']}]: "
+                            f"code={code} message={message}"
+                        )
+        except (requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError) as e:
+            last_error = e
+        if attempt < 3:
+            wait = 2 * attempt
+            print(f"[{cfg['display']}] TwelveData percobaan {attempt}/3 gagal "
+                  f"({type(last_error).__name__}), retry dalam {wait} detik...")
+            time.sleep(wait)
+    raise RuntimeError(
+        f"TwelveData gagal setelah 3 percobaan [{cfg['display']}]: {last_error}"
+    ) from last_error
 
 
 # ─── INDICATORS ───────────────────────────────────────────────────────────────
@@ -607,7 +723,7 @@ def run_daily_summary(cfg: dict):
 
 
 # ─── ENTRYPOINT ───────────────────────────────────────────────────────────────
-if __name__ == "__main__":
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Multi-Asset Signal Engine v3.1")
     parser.add_argument(
         "--mode",
@@ -621,11 +737,23 @@ if __name__ == "__main__":
         default="xau",
         help="Symbol: 'xau' (default, XAU/USD) atau 'btc' (BTC/USD via Binance)",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    symbol_cfg = get_symbol_config(args.symbol)
+    try:
+        _require_secrets()
+        symbol_cfg = get_symbol_config(args.symbol)
+        if args.mode == "daily-summary":
+            run_daily_summary(symbol_cfg)
+        else:
+            run_alert(symbol_cfg)
+    except Exception as e:
+        # JANGAN biarkan error mati diam-diam: kirim dulu ke Telegram,
+        # baru return 1 supaya Actions tetap menandai run sebagai gagal.
+        print(f"[fatal] {type(e).__name__}: {_scrub_secrets(str(e))}")
+        _send_error_alert(args.mode, args.symbol, e)
+        return 1
+    return 0
 
-    if args.mode == "daily-summary":
-        run_daily_summary(symbol_cfg)
-    else:
-        run_alert(symbol_cfg)
+
+if __name__ == "__main__":
+    sys.exit(main())
