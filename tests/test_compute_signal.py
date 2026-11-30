@@ -173,7 +173,14 @@ def test_breakout_bb_di_gate_trend():
 def test_rsi_dip_di_uptrend_boleh_beli():
     """RSI dip di dalam uptrend (bukan downtrend) TETAP dihitung BUY.
     Uptrend lalu koreksi 12x -3: trend jadi netral (bukan down),
-    RSI 26 (< 40) -> +2 BUY; ema9 > ema21 -> +1. Total score_buy = 3."""
+    RSI 26 (< 45).
+
+    v3.3 mengubah komposisi skornya: score_buy = 3 di ujung dip BUKAN
+    lagi "EMA 1 + RSI 2" — RSI dip di dasar dip di-veto (MACD hist masih
+    jatuh), jadi yang tersisa kredit tren lambat +3 (EMA21 masih di atas
+    EMA50). Satu candle recovery kemudian (+3, hist berbalik naik),
+    skor jadi 6 dan arah berubah BUY: slow 3 + RSI 2 + MACD turning 1.
+    """
     candles = uptrend(n=90, seed=2)
     p = float(candles[-1]["close"])
     for _ in range(12):
@@ -185,4 +192,12 @@ def test_rsi_dip_di_uptrend_boleh_beli():
     sig = se.compute_signal(CFG, candles)
     assert sig["trend_bias"] == "neutral"
     assert sig["rsi"] < 40
-    assert sig["score_buy"] == 3  # EMA 1 + RSI 2
+    assert sig["score_buy"] == 3  # tren lambat 3 (RSI di-veto di dasar)
+    # Satu candle recovery: hist berbalik naik -> BUY (3 + 2 + 1).
+    o = p
+    c = o + 3.0
+    candles.append({"open": f"{o:.2f}", "high": f"{c + 0.5:.2f}",
+                    "low": f"{o - 0.5:.2f}", "close": f"{c:.2f}"})
+    sig = se.compute_signal(CFG, candles)
+    assert sig["direction"] == "BUY"
+    assert sig["score_buy"] == 6

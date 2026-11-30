@@ -49,26 +49,45 @@ Versi sebelum v3.2 memakai RSI dan Bollinger Bands sebagai **sinyal kontrarian i
 - RSI rally (> 60) atau sentuhan band atas **hanya dihitung sebagai skor SELL** kalau `trend_bias` bukan "up" — konsepnya "jual saat harga rally sesaat di dalam downtrend/kondisi netral."
 - Kalau trend_bias berlawanan arah dengan sinyal RSI/BB (misal RSI oversold di tengah downtrend kuat), sinyal itu **diabaikan sepenuhnya** — tidak menyumbang skor ke arah mana pun.
 
+**v3.3 memperbaiki v3.2 yang ternyata terlalu ketat (diukur, PR #6):** fast-stack EMA9/21/50 patah di tiap pullback, sehingga BUY/SELL hampir tidak pernah tercapai — skor maks 5/9 di 20.000 random walk + 1.160 window emas real (Yahoo GC=F daily 2021–2026), 0 sinyal. Yang berubah:
+
+- **Tren lambat sebagai gerbang + kredit:** arah dan gerbang RSI/BB memakai EMA21 vs EMA50 (tren ~5–12 jam di M15), bukan fast-stack. Fast-stack tetap dihitung sebagai `trend_bias` untuk tampilan, tapi tidak lagi menggerbang skor. Pullback normal tidak lagi menghilangkan kredit tren +3.
+- **RSI 45/55 (dulu 40/60):** pullback di dalam uptrend umumnya bottom di RSI 40–50. Tambah kredit recovery +1: RSI 45–50 yang sedang naik (atau 50–55 yang sedang turun) — jembatan timing antara RSI dip (cepat) dan MACD (lag ~5 candle).
+- **MACD turning +1:** histogram yang sedang berbalik arah ke sisi tren lambat, kalau sisi itu belum dapat kredit penuh +2. (Ditulis sebagai `elif` sesudah cabang penuh, turning tidak pernah tercapai — hist>0 / hist<0 selalu mengaktifkan salah satu cabang penuh. Jangan ulangi kesalahan ini.)
+- **Veto momentum:** kredit timing RSI/BB hanya dihitung kalau MACD histogram tidak bergerak melawan arahnya (BUY butuh hist ≥ 0 atau sedang naik; SELL butuh hist ≤ 0 atau sedang turun). Tanpa veto, SELL lama menembak di tengah rally vertikal (RSI 70+, harga di atas band atas, hist +50) hanya karena tren lambat masih "down" — fwd return 10 bar setelah SELL seperti itu malah +1,1% s.d. +5,8%.
+
+Hasil ukur v3.3 (rolling window 100 candle, 30 seri per regime + 1.160 window emas real): BUY/SELL tercapai di orde beberapa persen per regime (random walk ~5%, pullback koheren 28–30 dari 30 seri), 0 flip langsung BUY↔SELL di semua regime sintetis + data real, dan fwd return 10 bar searah di kedua periode Yahoo (BUY +1,6%/+0,7% vs base +0,5%/+0,7%; SELL −1,2%/−2,2%). Threshold tetap 6, anti-spam tidak berubah.
+
 ### Aturan Entry
 
-**✅ BUY — kontribusi skor (maksimum 10):**
+**✅ BUY — kontribusi skor (maksimum 9):**
 ```
-+3   EMA9 > EMA21 > EMA50 dan price di atas ketiganya   (trend bullish penuh)
-+1   EMA9 > EMA21 saja                                   (trend bullish parsial)
-+2   RSI < 40   — HANYA jika trend_bias ≠ "down"          (dip di dalam uptrend/netral)
++3   EMA21 > EMA50                                   (tren lambat bullish)
++1   EMA21 == EMA50 dan EMA9 > EMA21                 (tren lambat datar, EMA cepat naik)
++2   RSI < 45 — HANYA jika EMA21 > EMA50 DAN momentum tidak melawan
+      (MACD hist >= 0 atau sedang naik)
++1   RSI 45–50 dan sedang naik — kondisi gerbang sama seperti di atas
 +2   MACD histogram > 0 dan MACD line > signal line
-+2   Price ≤ Bollinger band bawah — HANYA jika trend_bias ≠ "down"
-Sinyal BUY terpicu jika skor ≥ 6/10
++1   MACD histogram masih <= 0 TAPI sedang naik, dan EMA21 > EMA50
+      (turning — hanya kalau belum dapat kredit penuh +2)
++2   Price ≤ Bollinger band bawah — HANYA jika EMA21 > EMA50 DAN
+      momentum tidak melawan
+Sinyal BUY terpicu jika skor ≥ 6/9
 ```
 
-**🔴 SELL — kontribusi skor (maksimum 10):**
+**🔴 SELL — kontribusi skor (maksimum 9):**
 ```
-+3   EMA9 < EMA21 < EMA50 dan price di bawah ketiganya   (trend bearish penuh)
-+1   EMA9 < EMA21 saja                                   (trend bearish parsial)
-+2   RSI > 60   — HANYA jika trend_bias ≠ "up"            (rally di dalam downtrend/netral)
++3   EMA21 < EMA50                                   (tren lambat bearish)
++1   EMA21 == EMA50 dan EMA9 < EMA21                 (tren lambat datar, EMA cepat turun)
++2   RSI > 55 — HANYA jika EMA21 < EMA50 DAN momentum tidak melawan
+      (MACD hist <= 0 atau sedang turun)
++1   RSI 50–55 dan sedang turun — kondisi gerbang sama seperti di atas
 +2   MACD histogram < 0 dan MACD line < signal line
-+2   Price ≥ Bollinger band atas — HANYA jika trend_bias ≠ "up"
-Sinyal SELL terpicu jika skor ≥ 6/10
++1   MACD histogram masih >= 0 TAPI sedang turun, dan EMA21 < EMA50
+      (turning — hanya kalau belum dapat kredit penuh +2)
++2   Price ≥ Bollinger band atas — HANYA jika EMA21 < EMA50 DAN
+      momentum tidak melawan
+Sinyal SELL terpicu jika skor ≥ 6/9
 ```
 
 ### Risk Management
