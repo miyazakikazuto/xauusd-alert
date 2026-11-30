@@ -158,10 +158,13 @@ def test_state_simpan_sl_tp_sebagai_price_level(monkeypatch):
     """Dulu state menyimpan jarak ATR mentah; kini level harga aktual
     yang sama dengan pesan Telegram (BUY: SL di bawah, TP di atas).
 
-    Catatan: sinyal BUY/SELL hampir tidak pernah tercapai dari data
-    sintetis (skor maks 5/9 di 20.000 random walk + ribuan bentuk V —
-    lihat PR), jadi konversi ini diuji dengan compute_signal yang
-    di-mock mengembalikan sinyal BUY/SELL kalengan."""
+    Catatan: sebelum v3.3, sinyal BUY/SELL hampir tidak pernah tercapai
+    dari data sintetis (skor maks 5/9 di 20.000 random walk + ribuan
+    bentuk V — lihat PR #5), jadi konversi ini diuji dengan compute_signal
+    yang di-mock. Sejak v3.3 sinyal sudah tercapai pada setup koheren
+    (lihat tests/test_signal_reachability.py) — mock di sini dipertahankan
+    karena ia menguji konversi SL/TP secara terisolasi, bukan reachability.
+    """
     buy_sig = {"direction": "BUY", "trend_bias": "up", "score": 7,
                "score_buy": 7, "score_sell": 0, "price": 4100.0, "rsi": 35.0,
                "ema9": 4090.0, "ema21": 4080.0, "ema50": 4070.0,

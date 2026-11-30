@@ -14,6 +14,12 @@ Multi-Asset Signal Engine v3.2
         tengah downtrend kuat). Lihat README bagian "Aturan Entry" untuk
         spesifikasi skor lengkap — kode ini WAJIB selalu match dengan
         spek di README tersebut.
+- v3.3: skor dihitung dari tren LAMBAT (EMA21 vs EMA50), bukan fast-stack
+        — fast-stack patah di tiap pullback sehingga BUY/SELL tidak pernah
+        tercapai (skor maks 5/9; 0 sinyal di 20.000 random walk + 1.160
+        window emas real). RSI 40/60 -> 45/55 + kredit recovery +1, MACD
+        turning +1, veto momentum untuk kredit timing. Threshold tetap 6,
+        anti-spam tidak berubah.
 """
 
 import os
@@ -109,6 +115,10 @@ EMA_MID    = 21
 EMA_SLOW   = 50
 RSI_PERIOD = 14
 SCORE_THRESHOLD = 6
+# v3.3 — ambang timing (diukur, lihat PR #6): RSI dip/rally 45/55 (dulu
+# 40/60 — pullback uptrend umumnya bottom di 40–50).
+RSI_DIP_MAX   = 45
+RSI_RALLY_MIN = 55
 # Sinyal hanya valid kalau semua indikator punya window penuh — yang paling
 # panjang adalah EMA50. Di bawah ini compute_signal menolak data pendek
 # (dulu: diam-diam menghitung dengan angka yang salah / crash IndexError).
@@ -525,7 +535,9 @@ def compute_signal(cfg: dict, candles: list[dict]) -> dict:
     ema50 = ema50_vals[-1]
 
     rsi_val = rsi(closes, RSI_PERIOD)
+    rsi_prev = rsi(closes[:-1], RSI_PERIOD)
     macd_line, macd_signal, macd_hist = macd(closes)
+    _, _, macd_hist_prev = macd(closes[:-1])
     bb_mid, bb_upper, bb_lower = bollinger(closes)
     atr_val = atr(candles)
 
@@ -543,37 +555,82 @@ def compute_signal(cfg: dict, candles: list[dict]) -> dict:
     else:
         trend_bias = "neutral"
 
-    # EMA trend (kontribusi skor arah)
-    if trend_bias == "up":
+    # ─── TREND (v3.3): tren LAMBAT (EMA21 vs EMA50) sebagai gerbang + kredit ──
+    # Bukti ukur (PR #6): fast-stack (price>EMA9>EMA21>EMA50) patah di tiap
+    # pullback — pullback yang koheren justru kehilangan kredit tren +3 dan
+    # gerbang RSI/BB tepat saat sinyal dibutuhkan, sehingga skor maks mentok
+    # 5/9 (20.000 random walk + 1.160 window emas real 2021–2026: 0 BUY/SELL).
+    # Tren lambat bertahan melewati pullback normal (EMA21 vs EMA50 = tren
+    # ~5–12 jam di M15), jadi dipakai untuk kredit + gerbang. trend_bias
+    # (fast-stack) TETAP dihitung dan ditampilkan apa adanya — hanya tidak
+    # lagi dipakai sebagai gerbang scoring.
+    slow_up   = ema21 > ema50
+    slow_down = ema21 < ema50
+
+    # ─── VETO MOMENTUM (v3.3): kredit timing RSI/BB hanya dihitung kalau
+    # momentum (MACD histogram) tidak bergerak melawan arahnya ─────────────
+    # Bukti ukur: SELL lama menembak di tengah rally vertikal (RSI 70+,
+    # harga di atas band atas, MACD hist +50) hanya karena tren lambat masih
+    # "down" — fwd return 10 bar setelah SELL malah +1,1% s.d. +5,8% (harga
+    # lanjut naik). Veto lunak: BUY butuh hist >= 0 ATAU hist sedang naik;
+    # SELL butuh hist <= 0 ATAU hist sedang turun. Veto tidak berlaku untuk
+    # kredit MACD sendiri (MACD sudah mengukur arah momentum).
+    mom_ok_buy  = macd_hist >= 0 or macd_hist > macd_hist_prev
+    mom_ok_sell = macd_hist <= 0 or macd_hist < macd_hist_prev
+
+    # Kredit tren (maks 3, dari tren lambat; +1 parsial kalau tren lambat
+    # datar tapi EMA9 sudah di atas/di bawah EMA21).
+    if slow_up:
         score_buy += 3
-    elif trend_bias == "down":
+    elif slow_down:
         score_sell += 3
     elif ema9 > ema21:
         score_buy += 1
     elif ema9 < ema21:
         score_sell += 1
 
-    # RSI — TIMING signal, bukan kontrarian independen.
-    # RSI dip hanya dihitung sebagai skor BUY kalau trend_bias != "down"
-    # (dip di dalam uptrend/netral). RSI rally hanya skor SELL kalau
-    # trend_bias != "up". Kalau trend_bias berlawanan arah dengan RSI,
-    # sinyal diabaikan sepenuhnya — tidak menyumbang skor ke arah mana pun.
-    if rsi_val < 40 and trend_bias != "down":
+    # RSI — TIMING signal, di-gate tren lambat + veto momentum.
+    # Ambang dilonggarkan 40/60 -> 45/55: pullback di dalam uptrend
+    # umumnya bottom di RSI 40–50, bukan < 40. Kredit recovery +1 untuk
+    # RSI yang sedang berbalik (45–50 naik / 50–55 turun) — jembatan
+    # timing antara RSI dip dan MACD yang lag ~5 candle.
+    if rsi_val < RSI_DIP_MAX and slow_up and mom_ok_buy:
         score_buy += 2
-    elif rsi_val > 60 and trend_bias != "up":
+    elif rsi_val > RSI_RALLY_MIN and slow_down and mom_ok_sell:
         score_sell += 2
+    elif RSI_DIP_MAX <= rsi_val <= 50 and rsi_val > rsi_prev \
+            and slow_up and mom_ok_buy:
+        score_buy += 1
+    elif 50 <= rsi_val <= RSI_RALLY_MIN and rsi_val < rsi_prev \
+            and slow_down and mom_ok_sell:
+        score_sell += 1
 
-    # MACD — konfirmasi momentum, tidak di-gate (independen dari trend_bias
-    # by design, karena MACD sendiri sudah mengukur arah momentum).
-    if macd_line > macd_signal and macd_hist > 0:
+    # MACD — konfirmasi momentum, tidak di-gate tren (independen by design).
+    # v3.3: kredit turning +1 kalau histogram sedang berbalik arah ke sisi
+    # yang sama dengan tren lambat — tapi HANYA kalau sisi itu belum dapat
+    # kredit penuh. (Pelajaran dari pengukuran: turning yang ditulis
+    # sebagai `elif` sesudah cabang penuh tidak pernah tercapai, karena
+    # hist>0 / hist<0 selalu mengaktifkan salah satu cabang penuh. Turning
+    # yang ditumpuk di atas kredit penuh juga salah: uptrend biasa jadi
+    # 3+2+1 = 6 dan menembak tiap bar.)
+    macd_buy_full = macd_line > macd_signal and macd_hist > 0
+    macd_sell_full = macd_line < macd_signal and macd_hist < 0
+    if macd_buy_full:
         score_buy += 2
-    elif macd_line < macd_signal and macd_hist < 0:
+    elif macd_sell_full:
         score_sell += 2
+    if not macd_buy_full and macd_hist > macd_hist_prev and slow_up:
+        score_buy += 1
+    if not macd_sell_full and macd_hist < macd_hist_prev and slow_down:
+        score_sell += 1
 
-    # Bollinger Bands — TIMING signal, sama seperti RSI, di-gate trend_bias.
-    if price <= bb_lower and trend_bias != "down":
+    # Bollinger Bands — TIMING signal, di-gate tren lambat + veto momentum.
+    # v3.3: sentuhan band tetap +2 (bukan %B parsial — %B diuji dan
+    # ditolak: setelah kredit MACD-turning diperbaiki, %B tidak lagi
+    # menambah apa pun selain noise di sideways; lihat PR #6).
+    if price <= bb_lower and slow_up and mom_ok_buy:
         score_buy += 2
-    elif price >= bb_upper and trend_bias != "up":
+    elif price >= bb_upper and slow_down and mom_ok_sell:
         score_sell += 2
 
     # Determine signal
