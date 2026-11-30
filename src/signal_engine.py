@@ -33,12 +33,6 @@ WIB = timezone(timedelta(hours=7))
 def now_wib() -> datetime:
     return datetime.now(WIB)
 
-def to_wib_str(dt_utc: datetime, fmt: str = "%H:%M") -> str:
-    """Konversi naive UTC datetime ke string WIB."""
-    if dt_utc.tzinfo is None:
-        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-    return dt_utc.astimezone(WIB).strftime(fmt)
-
 
 # ─── TRADING DAY (cutoff 04:00 WIB, mengikuti London Close) ───────────────────
 DAILY_CUTOFF_HOUR = 4  # 04:00 WIB
@@ -282,10 +276,9 @@ def gist_read(filename: str) -> dict:
         return {}
 
 
-def gist_write(filename: str, data: dict):
-    """Tulis / update satu file di Gist. Retry sekali jika 409 Conflict."""
+def _gist_patch(payload: dict):
+    """Satu PATCH ke Gist, retry sekali jika 409 Conflict."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    payload = {"files": {filename: {"content": json.dumps(data, indent=2)}}}
     for attempt in range(2):
         r = _http("PATCH", url, headers=_gist_headers(), json_body=payload, timeout=10)
         if r.status_code == 409 and attempt == 0:
@@ -294,27 +287,23 @@ def gist_write(filename: str, data: dict):
             continue
         _gist_raise_for_status(r, "tulis gist")
         break
+
+
+def gist_write(filename: str, data: dict):
+    """Tulis / update satu file di Gist. Retry sekali jika 409 Conflict."""
+    _gist_patch({"files": {filename: {"content": json.dumps(data, indent=2)}}})
 
 
 def gist_write_multi(files: dict):
     """Tulis beberapa file ke Gist dalam SATU request (hindari 409 race condition).
     files = {filename: data_dict, ...}
     """
-    url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    payload = {
+    _gist_patch({
         "files": {
             fname: {"content": json.dumps(fdata, indent=2)}
             for fname, fdata in files.items()
         }
-    }
-    for attempt in range(2):
-        r = _http("PATCH", url, headers=_gist_headers(), json_body=payload, timeout=10)
-        if r.status_code == 409 and attempt == 0:
-            print(f"Gist 409 conflict — retry setelah 2 detik...")
-            time.sleep(2)
-            continue
-        _gist_raise_for_status(r, "tulis gist")
-        break
+    })
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -803,16 +792,10 @@ def run_daily_summary(cfg: dict):
     send_telegram(msg)
     print(f"[{cfg['display']}] Daily summary sent: {total} entries, dominant={dominant}")
 
-    # Reset history hari ini setelah summary dikirim (opsional)
-    # Hapus hari ini dari history supaya besok fresh
-    # history.pop(today, None)
-    # gist_write(cfg["gist_history"], history)
-    # — Dikomentari dulu, bisa diaktifkan jika mau auto-reset
-
 
 # ─── ENTRYPOINT ───────────────────────────────────────────────────────────────
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Multi-Asset Signal Engine v3.1")
+    parser = argparse.ArgumentParser(description="Multi-Asset Signal Engine v3.2")
     parser.add_argument(
         "--mode",
         choices=["alert", "daily-summary"],
