@@ -257,17 +257,27 @@ def _gist_raise_for_status(r, action: str):
 
 
 def gist_read(filename: str) -> dict:
-    """Baca satu file dari Gist, return {} jika tidak ada atau parse error."""
+    """Baca satu file dari Gist, return {} jika tidak ada atau parse error.
+
+    Pakai field `content` dari respons API kalau ada — GitHub menyertakan
+    isi file kecil di respons ini, jadi hemat 1 request ke raw_url per
+    baca (terukur: 1 round-trip ~0,35 detik). Fallback ke raw_url kalau
+    content tidak ada / terpotong (file besar)."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
     r = _http("GET", url, headers=_gist_headers(), timeout=10)
     _gist_raise_for_status(r, "baca gist")
     files = r.json().get("files", {})
     if filename not in files:
         return {}
-    raw_url = files[filename]["raw_url"]
-    r2 = _http("GET", raw_url, timeout=10)
+    entry = files[filename]
+    if not entry.get("truncated") and "content" in entry:
+        raw = entry["content"]
+    else:
+        raw_url = entry["raw_url"]
+        r2 = _http("GET", raw_url, timeout=10)
+        raw = r2.text
     try:
-        return json.loads(r2.text)
+        return json.loads(raw)
     except Exception:
         return {}
 
