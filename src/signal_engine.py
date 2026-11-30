@@ -22,7 +22,9 @@ import sys
 import json
 import time
 import argparse
-import requests
+import urllib.request
+import urllib.parse
+import urllib.error
 from datetime import datetime, timezone, timedelta
 
 # ─── TIMEZONE ─────────────────────────────────────────────────────────────────
@@ -152,6 +154,83 @@ def get_symbol_config(symbol_key: str) -> dict:
     return SYMBOLS[symbol_key]
 
 
+# ─── HTTP (stdlib, tanpa dependency eksternal) ────────────────────────────────
+# Dulu pakai `requests` (butuh `pip install` di tiap run Actions — terukur
+# ~6,6 detik untuk fresh install tanpa cache). Sekarang urllib stdlib: nol
+# dependency, tidak ada lagi step pip install di workflow.
+# Antarmuka di bawah meniru subset requests yang dipakai engine ini
+# (status_code / text / json() / raise_for_status), supaya call site
+# tidak berubah maknanya.
+class HTTPError(Exception):
+    """HTTP error dengan status code (pengganti requests.exceptions.HTTPError)."""
+    def __init__(self, status: int, body: str = ""):
+        super().__init__(f"HTTP {status}: {body[:200]}")
+        self.status_code = status
+        self.body = body
+
+
+class HTTPTimeout(Exception):
+    """Timeout / koneksi putus (pengganti requests Timeout)."""
+    pass
+
+
+class HTTPConnectionError(Exception):
+    """Gagal koneksi (pengganti requests ConnectionError)."""
+    pass
+
+
+class _Response:
+    """Respons HTTP minimal ala requests.Response."""
+    def __init__(self, status: int, body: bytes):
+        self.status_code = status
+        self._body = body
+
+    @property
+    def text(self) -> str:
+        return self._body.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise HTTPError(self.status_code, self.text)
+
+
+def _http(method: str, url: str, headers=None, json_body=None,
+          params=None, timeout: int = 10) -> _Response:
+    """Satu request HTTP. HTTP 4xx/5xx TIDAK raise di sini (seperti
+    requests.get biasa) — pemanggil yang memutuskan via raise_for_status()
+    atau cek status_code. Timeout/koneksi putus raise HTTPTimeout /
+    HTTPConnectionError."""
+    if params:
+        url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+    data = None
+    hdrs = dict(headers or {})
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _Response(resp.status, resp.read())
+    except urllib.error.HTTPError as e:
+        # HTTPError adalah subclass URLError — tangkap dulu, kembalikan
+        # sebagai respons supaya pemanggil bisa cek status_code-nya.
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return _Response(e.code, body)
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+            raise HTTPTimeout(str(e)) from e
+        raise HTTPConnectionError(str(e)) from e
+    except TimeoutError as e:
+        raise HTTPTimeout(str(e)) from e
+
+
 # ─── GIST HELPERS ─────────────────────────────────────────────────────────────
 def _gist_headers():
     return {
@@ -167,7 +246,7 @@ def _gist_raise_for_status(r, action: str):
     sebut itu secara eksplisit, tanpa pernah mencetak tokennya."""
     try:
         r.raise_for_status()
-    except requests.exceptions.HTTPError as e:
+    except HTTPError as e:
         if r.status_code == 401:
             raise RuntimeError(
                 f"Gist API 401 Unauthorized saat {action} — secret GH_PAT_GIST "
@@ -180,13 +259,13 @@ def _gist_raise_for_status(r, action: str):
 def gist_read(filename: str) -> dict:
     """Baca satu file dari Gist, return {} jika tidak ada atau parse error."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    r = requests.get(url, headers=_gist_headers(), timeout=10)
+    r = _http("GET", url, headers=_gist_headers(), timeout=10)
     _gist_raise_for_status(r, "baca gist")
     files = r.json().get("files", {})
     if filename not in files:
         return {}
     raw_url = files[filename]["raw_url"]
-    r2 = requests.get(raw_url, timeout=10)
+    r2 = _http("GET", raw_url, timeout=10)
     try:
         return json.loads(r2.text)
     except Exception:
@@ -198,7 +277,7 @@ def gist_write(filename: str, data: dict):
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
     payload = {"files": {filename: {"content": json.dumps(data, indent=2)}}}
     for attempt in range(2):
-        r = requests.patch(url, headers=_gist_headers(), json=payload, timeout=10)
+        r = _http("PATCH", url, headers=_gist_headers(), json_body=payload, timeout=10)
         if r.status_code == 409 and attempt == 0:
             print(f"Gist 409 conflict — retry setelah 2 detik...")
             time.sleep(2)
@@ -219,7 +298,7 @@ def gist_write_multi(files: dict):
         }
     }
     for attempt in range(2):
-        r = requests.patch(url, headers=_gist_headers(), json=payload, timeout=10)
+        r = _http("PATCH", url, headers=_gist_headers(), json_body=payload, timeout=10)
         if r.status_code == 409 and attempt == 0:
             print(f"Gist 409 conflict — retry setelah 2 detik...")
             time.sleep(2)
@@ -236,7 +315,7 @@ def send_telegram(text: str):
         "text": text,
         "parse_mode": "HTML",
     }
-    r = requests.post(url, json=payload, timeout=10)
+    r = _http("POST", url, json_body=payload, timeout=10)
     r.raise_for_status()
     return r.json()
 
@@ -284,7 +363,7 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
     last_error = None
     for attempt in range(1, 4):
         try:
-            r = requests.get(url, params=params, timeout=15)
+            r = _http("GET", url, params=params, timeout=15)
             if r.status_code == 429 or r.status_code >= 500:
                 last_error = RuntimeError(
                     f"TwelveData HTTP {r.status_code} [{cfg['display']}]"
@@ -313,8 +392,7 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
                             f"TwelveData error [{cfg['display']}]: "
                             f"code={code} message={message}"
                         )
-        except (requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError) as e:
+        except (HTTPTimeout, HTTPConnectionError) as e:
             last_error = e
         if attempt < 3:
             wait = 2 * attempt
