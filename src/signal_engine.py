@@ -22,6 +22,7 @@ import sys
 import json
 import time
 import argparse
+import html
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -108,6 +109,10 @@ EMA_MID    = 21
 EMA_SLOW   = 50
 RSI_PERIOD = 14
 SCORE_THRESHOLD = 6
+# Sinyal hanya valid kalau semua indikator punya window penuh — yang paling
+# panjang adalah EMA50. Di bawah ini compute_signal menolak data pendek
+# (dulu: diam-diam menghitung dengan angka yang salah / crash IndexError).
+MIN_CANDLES = EMA_SLOW
 
 # ─── CONFIG (PER-SYMBOL) ────────────────────────────────────────────────────────
 # Setiap symbol punya: parameter TwelveData, nama file Gist sendiri (state +
@@ -271,9 +276,13 @@ def gist_read(filename: str) -> dict:
         r2 = _http("GET", raw_url, timeout=10)
         raw = r2.text
     try:
-        return json.loads(raw)
+        data = json.loads(raw)
     except Exception:
         return {}
+    # File Gist ditulis bot sendiri, tapi isinya bisa rusak (edit manual).
+    # Kalau JSON-nya valid tapi bukan object, perlakukan sebagai kosong —
+    # pemanggil sudah punya default untuk {}.
+    return data if isinstance(data, dict) else {}
 
 
 def _gist_patch(payload: dict):
@@ -331,7 +340,10 @@ def _send_error_alert(mode: str, symbol_key: str, exc: BaseException):
         text = (
             f"🚨 <b>XAU Alert — Error</b>\n"
             f"Mode: {mode} | Symbol: {symbol_key}\n"
-            f"Error: {type(exc).__name__}: {_scrub_secrets(str(exc))}"
+            # Escape HTML: pesan exception bisa berisi <, >, & (mis. URL
+            # dengan & atau potongan JSON) — tanpa escape, Telegram menolak
+            # pesan (parse_mode HTML, 400) dan alert errornya hilang.
+            f"Error: {type(exc).__name__}: {html.escape(_scrub_secrets(str(exc)))}"
         )
         send_telegram(text)
         print("[error-alert] Alert error terkirim ke Telegram")
@@ -379,7 +391,9 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
                 if data is not None:
                     if "values" in data:
                         # Diurutkan dari terlama ke terbaru
-                        return list(reversed(data["values"]))
+                        candles = list(reversed(data["values"]))
+                        _validate_candles(candles, cfg)
+                        return candles
                     code = data.get("code", "?")
                     message = data.get("message", data)
                     if str(code) == "429":
@@ -404,7 +418,14 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
 
 
 # ─── INDICATORS ───────────────────────────────────────────────────────────────
+# Pembagi memakai JUMLAH SAMPEL AKTUAL, bukan period penuh. Untuk input
+# dengan window penuh hasilnya IDENTIK dengan rumus lama; untuk input pendek
+# rumus lama diam-diam salah (mis. bollinger membagi 20 padahal cuma ada
+# 3 close). compute_signal menolak input < MIN_CANDLES, jadi perbaikan ini
+# hanya berpengaruh pada pemanggilan langsung dengan data pendek.
 def ema(closes: list[float], period: int) -> list[float]:
+    if not closes:
+        raise ValueError("ema butuh minimal 1 close")
     k = 2 / (period + 1)
     result = [closes[0]]
     for price in closes[1:]:
@@ -414,10 +435,14 @@ def ema(closes: list[float], period: int) -> list[float]:
 
 def rsi(closes: list[float], period: int = 14) -> float:
     deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-    gains  = [d if d > 0 else 0 for d in deltas[-period:]]
-    losses = [-d if d < 0 else 0 for d in deltas[-period:]]
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    window = deltas[-period:]
+    if not window:
+        return 100.0
+    gains  = [d if d > 0 else 0 for d in window]
+    losses = [-d if d < 0 else 0 for d in window]
+    n = len(window)
+    avg_gain = sum(gains) / n
+    avg_loss = sum(losses) / n
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
@@ -435,8 +460,11 @@ def macd(closes: list[float]):
 
 def bollinger(closes: list[float], period: int = 20):
     window = closes[-period:]
-    mid = sum(window) / period
-    std = (sum((x - mid) ** 2 for x in window) / period) ** 0.5
+    if not window:
+        raise ValueError("bollinger butuh minimal 1 close")
+    n = len(window)
+    mid = sum(window) / n
+    std = (sum((x - mid) ** 2 for x in window) / n) ** 0.5
     return mid, mid + 2 * std, mid - 2 * std
 
 
@@ -447,11 +475,41 @@ def atr(candles: list[dict], period: int = 14) -> float:
         l = float(candles[i]["low"])
         pc = float(candles[i - 1]["close"])
         trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    return sum(trs[-period:]) / period
+    window = trs[-period:]
+    if not window:
+        return 0.0
+    return sum(window) / len(window)
+
+
+def _validate_candles(candles: list, cfg: dict):
+    """Pastikan tiap candle TwelveData punya OHLC numerik. Tanpa ini, candle
+    cacat baru ketahuan jauh di dalam compute_signal sebagai KeyError yang
+    samar — di sini pesannya langsung menyebut candle yang bermasalah."""
+    for c in candles:
+        if not isinstance(c, dict):
+            raise ValueError(
+                f"TwelveData candle bukan object [{cfg['display']}]: {c!r}")
+        for k in ("open", "high", "low", "close"):
+            try:
+                float(c[k])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(
+                    f"TwelveData candle tidak valid [{cfg['display']}]: "
+                    f"key {k} hilang/bukan angka: {c!r}")
 
 
 # ─── SCORING ──────────────────────────────────────────────────────────────────
 def compute_signal(cfg: dict, candles: list[dict]) -> dict:
+    if len(candles) < MIN_CANDLES:
+        # Dulu: candle kosong -> IndexError di ema(); candle 1-49 -> sinyal
+        # dihitung dari indikator yang belum punya window penuh (EMA50,
+        # RSI, Bollinger semuanya bias). Sekarang gagal dengan pesan jelas
+        # supaya masuk alert error Telegram (PR #4), bukan sinyal sampah.
+        raise ValueError(
+            f"Butuh minimal {MIN_CANDLES} candle untuk sinyal yang valid, "
+            f"dapat {len(candles)} — TwelveData mungkin mengembalikan data "
+            "tidak lengkap."
+        )
     closes = [float(c["close"]) for c in candles]
     price  = closes[-1]
 
@@ -551,6 +609,29 @@ def compute_signal(cfg: dict, candles: list[dict]) -> dict:
 
 
 # ─── ALERT SIGNAL (mode default) ──────────────────────────────────────────────
+def _normalize_state(state, cfg: dict) -> dict:
+    """Validasi state anti-spam dari Gist. State ditulis bot sendiri, tapi
+    isinya bisa rusak (edit manual / file korup): bukan dict, direction
+    tidak dikenal, atau entry_price bukan angka. Dulu itu crash run_alert
+    (AttributeError/TypeError) sehingga tidak ada alert sama sekali.
+    Sekarang: pakai default aman + tulis peringatan ke log."""
+    if not isinstance(state, dict):
+        print(f"[{cfg['display']}] State Gist rusak (bukan object) — pakai default")
+        return {}
+    clean = dict(state)
+    direction = clean.get("direction", "WAIT")
+    if direction not in ("BUY", "SELL", "WAIT"):
+        print(f"[{cfg['display']}] State Gist rusak (direction {direction!r}) — pakai WAIT")
+        clean["direction"] = "WAIT"
+    entry = clean.get("entry_price")
+    if entry is None:
+        clean.pop("entry_price", None)
+    elif isinstance(entry, bool) or not isinstance(entry, (int, float)):
+        print(f"[{cfg['display']}] State Gist rusak (entry_price {entry!r}) — pakai harga sekarang")
+        clean.pop("entry_price", None)
+    return clean
+
+
 def run_alert(cfg: dict):
     now_utc = datetime.now(timezone.utc)
 
@@ -564,7 +645,7 @@ def run_alert(cfg: dict):
 
     candles = fetch_ohlcv(cfg, 100)
     sig     = compute_signal(cfg, candles)
-    state   = gist_read(cfg["gist_state"])
+    state   = _normalize_state(gist_read(cfg["gist_state"]), cfg)
 
     prev_direction = state.get("direction", "WAIT")
     prev_entry     = state.get("entry_price", sig["price"])
@@ -695,6 +776,10 @@ def run_daily_summary(cfg: dict):
     today = just_closed_trading_day(now_wib())   # ← trading day yg baru ditutup (04:00 WIB)
     history = gist_read(cfg["gist_history"])
     entries = history.get(today, [])
+    if not isinstance(entries, list):
+        # Isi history korup (bukan list) — perlakukan sebagai hari kosong.
+        print(f"[{cfg['display']}] History Gist rusak untuk {today} (bukan list) — pakai kosong")
+        entries = []
 
     # Ambil harga penutup saat ini untuk referensi
     try:
