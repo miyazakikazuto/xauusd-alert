@@ -196,15 +196,23 @@ python src/signal_engine.py --mode daily-summary --symbol xau
 
 ## 📊 STRUKTUR FILE
 
-```
+```text
 xauusd-alert/
 ├── .github/
 │   └── workflows/
-│       └── xauusd_signal.yml    # Trigger via workflow_dispatch (dipicu cron-job.org)
+│       ├── xauusd_signal.yml    # Trigger via workflow_dispatch (dipicu cron-job.org)
+│       └── tests.yml            # CI: pytest + hypothesis (tiap push/PR)
 ├── src/
-│   └── signal_engine.py         # Engine analisis utama
-├── requirements.txt             # Python dependencies
+│   └── signal_engine.py         # Engine analisis utama (stdlib saja, nol dependency eksternal)
+├── tests/
+│   └── test_*.py                # Property + regression tests (lihat tests.yml)
 └── README.md                    # Dokumentasi ini
 ```
+
+> **Nol dependency runtime:** engine memakai `urllib` stdlib Python saja —
+> tidak ada `requirements.txt` dan tidak ada `pip install` di workflow.
+> Run XAU di luar jam market (Sabtu–Minggu, atau 21:00–07:00 UTC) di-skip
+> oleh step gate **sebelum** checkout/setup-python, jadi tidak makan
+> menit Actions.
 
 > **Soal log:** sistem ini tidak menulis file log fisik ke repo (tidak ada folder `logs/`). Semua output `print()` dari tiap run — termasuk alasan skip ("Weekend — skip", "Outside market hours — skip"), hasil skor, dan status alert — bisa dilihat langsung di **tab Actions → pilih run → buka step "Run Signal Engine"**. Itulah log kamu yang sebenarnya.
