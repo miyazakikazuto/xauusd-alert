@@ -418,11 +418,14 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
 
 
 # ─── INDICATORS ───────────────────────────────────────────────────────────────
-# Pembagi memakai JUMLAH SAMPEL AKTUAL, bukan period penuh. Untuk input
-# dengan window penuh hasilnya IDENTIK dengan rumus lama; untuk input pendek
-# rumus lama diam-diam salah (mis. bollinger membagi 20 padahal cuma ada
-# 3 close). compute_signal menolak input < MIN_CANDLES, jadi perbaikan ini
-# hanya berpengaruh pada pemanggilan langsung dengan data pendek.
+# Pembagi memakai JUMLAH SAMPEL AKTUAL, bukan period penuh. Untuk bollinger
+# dan atr hasilnya IDENTIK dengan rumus lama untuk window penuh, dan benar
+# untuk window pendek (rumus lama diam-diam salah, mis. bollinger membagi
+# 20 padahal cuma ada 3 close). Untuk rsi pembaginya saling meniadakan
+# (RS = rasio gain/loss), jadi hasilnya sama persis dengan rumus lama untuk
+# semua input — diseragamkan demi konsistensi. compute_signal menolak input
+# < MIN_CANDLES, jadi perbaikan ini hanya berpengaruh pada pemanggilan
+# langsung dengan data pendek.
 def ema(closes: list[float], period: int) -> list[float]:
     if not closes:
         raise ValueError("ema butuh minimal 1 close")
