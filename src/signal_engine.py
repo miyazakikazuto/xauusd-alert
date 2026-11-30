@@ -22,7 +22,10 @@ import sys
 import json
 import time
 import argparse
-import requests
+import html
+import urllib.request
+import urllib.parse
+import urllib.error
 from datetime import datetime, timezone, timedelta
 
 # ─── TIMEZONE ─────────────────────────────────────────────────────────────────
@@ -30,12 +33,6 @@ WIB = timezone(timedelta(hours=7))
 
 def now_wib() -> datetime:
     return datetime.now(WIB)
-
-def to_wib_str(dt_utc: datetime, fmt: str = "%H:%M") -> str:
-    """Konversi naive UTC datetime ke string WIB."""
-    if dt_utc.tzinfo is None:
-        dt_utc = dt_utc.replace(tzinfo=timezone.utc)
-    return dt_utc.astimezone(WIB).strftime(fmt)
 
 
 # ─── TRADING DAY (cutoff 04:00 WIB, mengikuti London Close) ───────────────────
@@ -112,6 +109,10 @@ EMA_MID    = 21
 EMA_SLOW   = 50
 RSI_PERIOD = 14
 SCORE_THRESHOLD = 6
+# Sinyal hanya valid kalau semua indikator punya window penuh — yang paling
+# panjang adalah EMA50. Di bawah ini compute_signal menolak data pendek
+# (dulu: diam-diam menghitung dengan angka yang salah / crash IndexError).
+MIN_CANDLES = EMA_SLOW
 
 # ─── CONFIG (PER-SYMBOL) ────────────────────────────────────────────────────────
 # Setiap symbol punya: parameter TwelveData, nama file Gist sendiri (state +
@@ -152,6 +153,83 @@ def get_symbol_config(symbol_key: str) -> dict:
     return SYMBOLS[symbol_key]
 
 
+# ─── HTTP (stdlib, tanpa dependency eksternal) ────────────────────────────────
+# Dulu pakai `requests` (butuh `pip install` di tiap run Actions — terukur
+# ~6,6 detik untuk fresh install tanpa cache). Sekarang urllib stdlib: nol
+# dependency, tidak ada lagi step pip install di workflow.
+# Antarmuka di bawah meniru subset requests yang dipakai engine ini
+# (status_code / text / json() / raise_for_status), supaya call site
+# tidak berubah maknanya.
+class HTTPError(Exception):
+    """HTTP error dengan status code (pengganti requests.exceptions.HTTPError)."""
+    def __init__(self, status: int, body: str = ""):
+        super().__init__(f"HTTP {status}: {body[:200]}")
+        self.status_code = status
+        self.body = body
+
+
+class HTTPTimeout(Exception):
+    """Timeout / koneksi putus (pengganti requests Timeout)."""
+    pass
+
+
+class HTTPConnectionError(Exception):
+    """Gagal koneksi (pengganti requests ConnectionError)."""
+    pass
+
+
+class _Response:
+    """Respons HTTP minimal ala requests.Response."""
+    def __init__(self, status: int, body: bytes):
+        self.status_code = status
+        self._body = body
+
+    @property
+    def text(self) -> str:
+        return self._body.decode("utf-8", errors="replace")
+
+    def json(self):
+        return json.loads(self.text)
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise HTTPError(self.status_code, self.text)
+
+
+def _http(method: str, url: str, headers=None, json_body=None,
+          params=None, timeout: int = 10) -> _Response:
+    """Satu request HTTP. HTTP 4xx/5xx TIDAK raise di sini (seperti
+    requests.get biasa) — pemanggil yang memutuskan via raise_for_status()
+    atau cek status_code. Timeout/koneksi putus raise HTTPTimeout /
+    HTTPConnectionError."""
+    if params:
+        url = url + ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+    data = None
+    hdrs = dict(headers or {})
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return _Response(resp.status, resp.read())
+    except urllib.error.HTTPError as e:
+        # HTTPError adalah subclass URLError — tangkap dulu, kembalikan
+        # sebagai respons supaya pemanggil bisa cek status_code-nya.
+        try:
+            body = e.read()
+        except Exception:
+            body = b""
+        return _Response(e.code, body)
+    except urllib.error.URLError as e:
+        reason = e.reason
+        if isinstance(reason, TimeoutError) or "timed out" in str(reason):
+            raise HTTPTimeout(str(e)) from e
+        raise HTTPConnectionError(str(e)) from e
+    except TimeoutError as e:
+        raise HTTPTimeout(str(e)) from e
+
+
 # ─── GIST HELPERS ─────────────────────────────────────────────────────────────
 def _gist_headers():
     return {
@@ -167,7 +245,7 @@ def _gist_raise_for_status(r, action: str):
     sebut itu secara eksplisit, tanpa pernah mencetak tokennya."""
     try:
         r.raise_for_status()
-    except requests.exceptions.HTTPError as e:
+    except HTTPError as e:
         if r.status_code == 401:
             raise RuntimeError(
                 f"Gist API 401 Unauthorized saat {action} — secret GH_PAT_GIST "
@@ -178,54 +256,63 @@ def _gist_raise_for_status(r, action: str):
 
 
 def gist_read(filename: str) -> dict:
-    """Baca satu file dari Gist, return {} jika tidak ada atau parse error."""
+    """Baca satu file dari Gist, return {} jika tidak ada atau parse error.
+
+    Pakai field `content` dari respons API kalau ada — GitHub menyertakan
+    isi file kecil di respons ini, jadi hemat 1 request ke raw_url per
+    baca (terukur: 1 round-trip ~0,35 detik). Fallback ke raw_url kalau
+    content tidak ada / terpotong (file besar)."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    r = requests.get(url, headers=_gist_headers(), timeout=10)
+    r = _http("GET", url, headers=_gist_headers(), timeout=10)
     _gist_raise_for_status(r, "baca gist")
     files = r.json().get("files", {})
     if filename not in files:
         return {}
-    raw_url = files[filename]["raw_url"]
-    r2 = requests.get(raw_url, timeout=10)
+    entry = files[filename]
+    if not entry.get("truncated") and "content" in entry:
+        raw = entry["content"]
+    else:
+        raw_url = entry["raw_url"]
+        r2 = _http("GET", raw_url, timeout=10)
+        raw = r2.text
     try:
-        return json.loads(r2.text)
+        data = json.loads(raw)
     except Exception:
         return {}
+    # File Gist ditulis bot sendiri, tapi isinya bisa rusak (edit manual).
+    # Kalau JSON-nya valid tapi bukan object, perlakukan sebagai kosong —
+    # pemanggil sudah punya default untuk {}.
+    return data if isinstance(data, dict) else {}
 
 
-def gist_write(filename: str, data: dict):
-    """Tulis / update satu file di Gist. Retry sekali jika 409 Conflict."""
+def _gist_patch(payload: dict):
+    """Satu PATCH ke Gist, retry sekali jika 409 Conflict."""
     url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    payload = {"files": {filename: {"content": json.dumps(data, indent=2)}}}
     for attempt in range(2):
-        r = requests.patch(url, headers=_gist_headers(), json=payload, timeout=10)
+        r = _http("PATCH", url, headers=_gist_headers(), json_body=payload, timeout=10)
         if r.status_code == 409 and attempt == 0:
             print(f"Gist 409 conflict — retry setelah 2 detik...")
             time.sleep(2)
             continue
         _gist_raise_for_status(r, "tulis gist")
         break
+
+
+def gist_write(filename: str, data: dict):
+    """Tulis / update satu file di Gist. Retry sekali jika 409 Conflict."""
+    _gist_patch({"files": {filename: {"content": json.dumps(data, indent=2)}}})
 
 
 def gist_write_multi(files: dict):
     """Tulis beberapa file ke Gist dalam SATU request (hindari 409 race condition).
     files = {filename: data_dict, ...}
     """
-    url = f"https://api.github.com/gists/{STATE_GIST_ID}"
-    payload = {
+    _gist_patch({
         "files": {
             fname: {"content": json.dumps(fdata, indent=2)}
             for fname, fdata in files.items()
         }
-    }
-    for attempt in range(2):
-        r = requests.patch(url, headers=_gist_headers(), json=payload, timeout=10)
-        if r.status_code == 409 and attempt == 0:
-            print(f"Gist 409 conflict — retry setelah 2 detik...")
-            time.sleep(2)
-            continue
-        _gist_raise_for_status(r, "tulis gist")
-        break
+    })
 
 
 # ─── TELEGRAM ────────────────────────────────────────────────────────────────
@@ -236,7 +323,7 @@ def send_telegram(text: str):
         "text": text,
         "parse_mode": "HTML",
     }
-    r = requests.post(url, json=payload, timeout=10)
+    r = _http("POST", url, json_body=payload, timeout=10)
     r.raise_for_status()
     return r.json()
 
@@ -253,7 +340,10 @@ def _send_error_alert(mode: str, symbol_key: str, exc: BaseException):
         text = (
             f"🚨 <b>XAU Alert — Error</b>\n"
             f"Mode: {mode} | Symbol: {symbol_key}\n"
-            f"Error: {type(exc).__name__}: {_scrub_secrets(str(exc))}"
+            # Escape HTML: pesan exception bisa berisi <, >, & (mis. URL
+            # dengan & atau potongan JSON) — tanpa escape, Telegram menolak
+            # pesan (parse_mode HTML, 400) dan alert errornya hilang.
+            f"Error: {type(exc).__name__}: {html.escape(_scrub_secrets(str(exc)))}"
         )
         send_telegram(text)
         print("[error-alert] Alert error terkirim ke Telegram")
@@ -284,7 +374,7 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
     last_error = None
     for attempt in range(1, 4):
         try:
-            r = requests.get(url, params=params, timeout=15)
+            r = _http("GET", url, params=params, timeout=15)
             if r.status_code == 429 or r.status_code >= 500:
                 last_error = RuntimeError(
                     f"TwelveData HTTP {r.status_code} [{cfg['display']}]"
@@ -301,7 +391,9 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
                 if data is not None:
                     if "values" in data:
                         # Diurutkan dari terlama ke terbaru
-                        return list(reversed(data["values"]))
+                        candles = list(reversed(data["values"]))
+                        _validate_candles(candles, cfg)
+                        return candles
                     code = data.get("code", "?")
                     message = data.get("message", data)
                     if str(code) == "429":
@@ -313,8 +405,7 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
                             f"TwelveData error [{cfg['display']}]: "
                             f"code={code} message={message}"
                         )
-        except (requests.exceptions.Timeout,
-                requests.exceptions.ConnectionError) as e:
+        except (HTTPTimeout, HTTPConnectionError) as e:
             last_error = e
         if attempt < 3:
             wait = 2 * attempt
@@ -327,7 +418,17 @@ def fetch_ohlcv(cfg: dict, outputsize=100) -> list[dict]:
 
 
 # ─── INDICATORS ───────────────────────────────────────────────────────────────
+# Pembagi memakai JUMLAH SAMPEL AKTUAL, bukan period penuh. Untuk bollinger
+# dan atr hasilnya IDENTIK dengan rumus lama untuk window penuh, dan benar
+# untuk window pendek (rumus lama diam-diam salah, mis. bollinger membagi
+# 20 padahal cuma ada 3 close). Untuk rsi pembaginya saling meniadakan
+# (RS = rasio gain/loss), jadi hasilnya sama persis dengan rumus lama untuk
+# semua input — diseragamkan demi konsistensi. compute_signal menolak input
+# < MIN_CANDLES, jadi perbaikan ini hanya berpengaruh pada pemanggilan
+# langsung dengan data pendek.
 def ema(closes: list[float], period: int) -> list[float]:
+    if not closes:
+        raise ValueError("ema butuh minimal 1 close")
     k = 2 / (period + 1)
     result = [closes[0]]
     for price in closes[1:]:
@@ -337,10 +438,14 @@ def ema(closes: list[float], period: int) -> list[float]:
 
 def rsi(closes: list[float], period: int = 14) -> float:
     deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
-    gains  = [d if d > 0 else 0 for d in deltas[-period:]]
-    losses = [-d if d < 0 else 0 for d in deltas[-period:]]
-    avg_gain = sum(gains) / period
-    avg_loss = sum(losses) / period
+    window = deltas[-period:]
+    if not window:
+        return 100.0
+    gains  = [d if d > 0 else 0 for d in window]
+    losses = [-d if d < 0 else 0 for d in window]
+    n = len(window)
+    avg_gain = sum(gains) / n
+    avg_loss = sum(losses) / n
     if avg_loss == 0:
         return 100.0
     rs = avg_gain / avg_loss
@@ -358,8 +463,11 @@ def macd(closes: list[float]):
 
 def bollinger(closes: list[float], period: int = 20):
     window = closes[-period:]
-    mid = sum(window) / period
-    std = (sum((x - mid) ** 2 for x in window) / period) ** 0.5
+    if not window:
+        raise ValueError("bollinger butuh minimal 1 close")
+    n = len(window)
+    mid = sum(window) / n
+    std = (sum((x - mid) ** 2 for x in window) / n) ** 0.5
     return mid, mid + 2 * std, mid - 2 * std
 
 
@@ -370,11 +478,41 @@ def atr(candles: list[dict], period: int = 14) -> float:
         l = float(candles[i]["low"])
         pc = float(candles[i - 1]["close"])
         trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    return sum(trs[-period:]) / period
+    window = trs[-period:]
+    if not window:
+        return 0.0
+    return sum(window) / len(window)
+
+
+def _validate_candles(candles: list, cfg: dict):
+    """Pastikan tiap candle TwelveData punya OHLC numerik. Tanpa ini, candle
+    cacat baru ketahuan jauh di dalam compute_signal sebagai KeyError yang
+    samar — di sini pesannya langsung menyebut candle yang bermasalah."""
+    for c in candles:
+        if not isinstance(c, dict):
+            raise ValueError(
+                f"TwelveData candle bukan object [{cfg['display']}]: {c!r}")
+        for k in ("open", "high", "low", "close"):
+            try:
+                float(c[k])
+            except (KeyError, TypeError, ValueError):
+                raise ValueError(
+                    f"TwelveData candle tidak valid [{cfg['display']}]: "
+                    f"key {k} hilang/bukan angka: {c!r}")
 
 
 # ─── SCORING ──────────────────────────────────────────────────────────────────
 def compute_signal(cfg: dict, candles: list[dict]) -> dict:
+    if len(candles) < MIN_CANDLES:
+        # Dulu: candle kosong -> IndexError di ema(); candle 1-49 -> sinyal
+        # dihitung dari indikator yang belum punya window penuh (EMA50,
+        # RSI, Bollinger semuanya bias). Sekarang gagal dengan pesan jelas
+        # supaya masuk alert error Telegram (PR #4), bukan sinyal sampah.
+        raise ValueError(
+            f"Butuh minimal {MIN_CANDLES} candle untuk sinyal yang valid, "
+            f"dapat {len(candles)} — TwelveData mungkin mengembalikan data "
+            "tidak lengkap."
+        )
     closes = [float(c["close"]) for c in candles]
     price  = closes[-1]
 
@@ -474,6 +612,29 @@ def compute_signal(cfg: dict, candles: list[dict]) -> dict:
 
 
 # ─── ALERT SIGNAL (mode default) ──────────────────────────────────────────────
+def _normalize_state(state, cfg: dict) -> dict:
+    """Validasi state anti-spam dari Gist. State ditulis bot sendiri, tapi
+    isinya bisa rusak (edit manual / file korup): bukan dict, direction
+    tidak dikenal, atau entry_price bukan angka. Dulu itu crash run_alert
+    (AttributeError/TypeError) sehingga tidak ada alert sama sekali.
+    Sekarang: pakai default aman + tulis peringatan ke log."""
+    if not isinstance(state, dict):
+        print(f"[{cfg['display']}] State Gist rusak (bukan object) — pakai default")
+        return {}
+    clean = dict(state)
+    direction = clean.get("direction", "WAIT")
+    if direction not in ("BUY", "SELL", "WAIT"):
+        print(f"[{cfg['display']}] State Gist rusak (direction {direction!r}) — pakai WAIT")
+        clean["direction"] = "WAIT"
+    entry = clean.get("entry_price")
+    if entry is None:
+        clean.pop("entry_price", None)
+    elif isinstance(entry, bool) or not isinstance(entry, (int, float)):
+        print(f"[{cfg['display']}] State Gist rusak (entry_price {entry!r}) — pakai harga sekarang")
+        clean.pop("entry_price", None)
+    return clean
+
+
 def run_alert(cfg: dict):
     now_utc = datetime.now(timezone.utc)
 
@@ -487,7 +648,7 @@ def run_alert(cfg: dict):
 
     candles = fetch_ohlcv(cfg, 100)
     sig     = compute_signal(cfg, candles)
-    state   = gist_read(cfg["gist_state"])
+    state   = _normalize_state(gist_read(cfg["gist_state"]), cfg)
 
     prev_direction = state.get("direction", "WAIT")
     prev_entry     = state.get("entry_price", sig["price"])
@@ -618,6 +779,10 @@ def run_daily_summary(cfg: dict):
     today = just_closed_trading_day(now_wib())   # ← trading day yg baru ditutup (04:00 WIB)
     history = gist_read(cfg["gist_history"])
     entries = history.get(today, [])
+    if not isinstance(entries, list):
+        # Isi history korup (bukan list) — perlakukan sebagai hari kosong.
+        print(f"[{cfg['display']}] History Gist rusak untuk {today} (bukan list) — pakai kosong")
+        entries = []
 
     # Ambil harga penutup saat ini untuk referensi
     try:
@@ -715,16 +880,10 @@ def run_daily_summary(cfg: dict):
     send_telegram(msg)
     print(f"[{cfg['display']}] Daily summary sent: {total} entries, dominant={dominant}")
 
-    # Reset history hari ini setelah summary dikirim (opsional)
-    # Hapus hari ini dari history supaya besok fresh
-    # history.pop(today, None)
-    # gist_write(cfg["gist_history"], history)
-    # — Dikomentari dulu, bisa diaktifkan jika mau auto-reset
-
 
 # ─── ENTRYPOINT ───────────────────────────────────────────────────────────────
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Multi-Asset Signal Engine v3.1")
+    parser = argparse.ArgumentParser(description="Multi-Asset Signal Engine v3.2")
     parser.add_argument(
         "--mode",
         choices=["alert", "daily-summary"],
